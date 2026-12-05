@@ -39,6 +39,8 @@ ARTIFACTS_DIR = ROOT_DIR / "models" / "artifacts"
 REPORTS_DIR = ROOT_DIR / "reports" / "second_look_lightgbm"
 STAGE1_PATH = PREDICTIONS_DIR / "logistic_labeled_predictions.csv"
 STAGE1_SCORE_PATH = PREDICTIONS_DIR / "logistic_score_predictions.csv"
+# labeled splits written by logistic_baseline.py, stacked when STAGE1_PATH does not exist
+STAGE1_LABELED_SPLITS = ["train", "calibration", "policy_validation", "holdout"]
 LOGISTIC_ARTIFACT_PATH = ARTIFACTS_DIR / "logistic_pipeline.joblib"
 SECOND_LOOK_CUTOFF = 0.20
 REPAID_VALUE = 2_000
@@ -52,8 +54,29 @@ TRAIN_ROUTE_CALIBRATION_WEEKS = 8
 TRAIN_ROUTE_FOLD_WEEKS = 8
 
 
+def read_stage1_file(path: Path) -> pd.DataFrame:
+    """Read one Stage 1 predictions file, or build the labeled one from the per-split files.
+
+    logistic_baseline.py writes one file per split (logistic_{split}_predictions.csv)
+    rather than a single labeled file, so when the default combined file is missing
+    the labeled splits are stacked instead.
+    """
+    if path.is_file():
+        return pd.read_csv(path)
+    if path != STAGE1_PATH:
+        raise FileNotFoundError(f"Missing {path}")
+    split_files = [PREDICTIONS_DIR / f"logistic_{split}_predictions.csv" for split in STAGE1_LABELED_SPLITS]
+    missing = [str(p) for p in split_files if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Missing Stage 1 prediction file(s):\n  " + "\n  ".join(missing)
+            + "\n\nRun models/logistic_baseline.py first."
+        )
+    return pd.concat([pd.read_csv(p) for p in split_files], ignore_index=True)
+
+
 def load_stage1_predictions(path: Path) -> pd.DataFrame:
-    predictions = pd.read_csv(path)
+    predictions = read_stage1_file(path)
     if "p_default" not in predictions and "predicted_default_probability" in predictions:
         predictions = predictions.rename(
             columns={"predicted_default_probability": "p_default"}
