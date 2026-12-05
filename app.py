@@ -5,16 +5,27 @@ Run from the repository root:
 
     streamlit run app.py
 
-The comparison pages read holdout predictions written by the model scripts. The
-applicant page uses packaged models when they can be loaded and otherwise falls
-back to the matching precomputed holdout prediction.
+Compares lending policies on the holdout applicants (weeks 76-91):
+
+- Baseline: logistic regression alone (models/logistic_baseline.py).
+- Baseline + second look: thin-file applicants the baseline does not approve are
+  re-scored by a second-look model, either LightGBM
+  (models/train_second_look_lightgbm.py) or a random forest
+  (models/train_second_look_random_forest.py).
+
+Business impact shows profit and fairness for each pipeline. The applicant page uses
+packaged models when they can be loaded and otherwise falls back to the matching
+precomputed holdout prediction. Model performance compares the models on the
+applicants the second look scores.
 """
 
 import sys
+from typing import Any
 from pathlib import Path
 
 import joblib
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score, roc_curve
@@ -27,14 +38,42 @@ FEATURES_PATH = ROOT_DIR / "data" / "features" / "train_features.csv"
 sys.path.insert(0, str(ROOT_DIR))
 from models.predict_logistic import score_dataframe
 from models.splits import get_features_target_segment
+from models.train_second_look_lightgbm import DEFAULT_COST, REPAID_VALUE
+from notebooks.train_lightgbm import apply_prep
 
 BASELINE = "logistic_regression"
-LABELS = {
-    "logistic_regression": "Logistic Regression (baseline)",
-    "lightgbm": "LightGBM",
+STAGE1_PREDICTIONS = PREDICTIONS_DIR / "logistic_holdout_predictions.csv"
+DEFAULT_SECOND_CUTOFF = 0.20
+DEFAULT_RATE_LIMIT = 0.10
+
+# Second-look models: each scores only thin-file applicants the baseline did not approve,
+# so their probabilities live in p_<name> columns (NaN for everyone else), not pd_* columns.
+SECOND_LOOK_MODELS = {
+    "second_look_lightgbm": {
+        "short": "LightGBM",
+        "predictions": PREDICTIONS_DIR / "second_look_lightgbm_holdout.csv",
+        "probability_column": "p_default",
+        "artifact": "second_look_lightgbm.joblib",
+        "command": "python models/train_second_look_lightgbm.py",
+    },
+    "second_look_random_forest": {
+        "short": "Random forest",
+        "predictions": PREDICTIONS_DIR / "two_stage_random_forest_holdout.csv",
+        "probability_column": "p_second_look",
+        "artifact": "second_look_random_forest.joblib",
+        "command": "python models/train_second_look_random_forest.py",
+    },
 }
+LABELS = {
+    BASELINE: "Logistic Regression (baseline)",
+    "second_look_lightgbm": "Second-look LightGBM",
+    "second_look_random_forest": "Second-look random forest",
+}
+POLICY_BASELINE = "Baseline (logistic regression)"
+POLICY_PIPELINE = "Baseline + second look"
+POLICY_LOOSER = "Baseline, looser thin-file cutoff"
 PREDICTION_SPECS = {
-    "logistic_regression": {
+    BASELINE: {
         "filenames": (
             "logistic_holdout_predictions.csv",
             "holdout_logistic_regression.csv",
@@ -45,19 +84,19 @@ PREDICTION_SPECS = {
             "pd",
         ),
     },
-    "lightgbm": {
-        "filenames": ("holdout_lightgbm.csv",),
-        "probability_columns": ("pd", "p_default", "predicted_default_probability"),
-    },
 }
 ARTIFACT_SPECS = {
-    "logistic_regression": ("logistic_pipeline.joblib", "logistic_regression.joblib"),
-    "lightgbm": ("lightgbm.joblib",),
+    BASELINE: ("logistic_pipeline.joblib", "logistic_regression.joblib"),
+    **{name: (spec["artifact"],) for name, spec in SECOND_LOOK_MODELS.items()},
 }
 
 
 def label(name: str) -> str:
     return LABELS.get(name, name.replace("_", " ").title())
+
+
+def short_label(name: str) -> str:
+    return SECOND_LOOK_MODELS[name]["short"]
 
 
 def find_artifact(filenames: tuple[str, ...]) -> Path | None:
@@ -136,11 +175,118 @@ def load_predictions() -> pd.DataFrame | None:
     return merged
 
 
+@st.cache_data
+def load_routes() -> tuple[pd.DataFrame, list[str], dict[str, str]]:
+    """Baseline route for every holdout applicant, plus each second-look model's probability.
+
+    Columns: case_id, first_pass_approve (the baseline's decision), referred (thin-file
+    and not approved by the baseline) and p_<model> per second-look model (NaN unless
+    referred). Also returns the models that loaded and, for the rest, why not.
+    """
+    routes = pd.read_csv(
+        STAGE1_PREDICTIONS, usecols=["case_id", "first_pass_approve", "is_thin_file"]
+    )
+    routes["first_pass_approve"] = routes["first_pass_approve"].astype(bool)
+    routes["referred"] = (routes["is_thin_file"] == 1) & ~routes["first_pass_approve"]
+
+    available: list[str] = []
+    problems: dict[str, str] = {}
+    for name, spec in SECOND_LOOK_MODELS.items():
+        path = spec["predictions"]
+        if not path.is_file():
+            problems[name] = f"no `{path.name}` found. Run `{spec['command']}` first."
+            continue
+        second = pd.read_csv(path, usecols=["case_id", spec["probability_column"]])
+        second = second.rename(columns={spec["probability_column"]: f"p_{name}"})
+        merged = routes.merge(second, on="case_id", how="left", validate="one_to_one")
+        if merged.loc[merged["referred"], f"p_{name}"].isna().any():
+            problems[name] = (
+                f"`{path.name}` does not cover every thin-file applicant the baseline turns "
+                f"down. Rerun `{spec['command']}`."
+            )
+            continue
+        routes = merged
+        available.append(name)
+    return routes.drop(columns="is_thin_file"), available, problems
+
+
+def policy_summary(frame: pd.DataFrame, approved: pd.Series, name: str) -> dict:
+    """Approval, risk, profit and inclusion numbers for one policy on the holdout."""
+    repaid = frame["target"] == 0
+    established = approved[repaid & (frame["is_thin_file"] == 0)].mean()
+    thin_file = approved[repaid & (frame["is_thin_file"] == 1)].mean()
+    return {
+        "Policy": name,
+        "Approved": int(approved.sum()),
+        "Approval rate": approved.mean(),
+        "Default rate (approved)": frame.loc[approved, "target"].mean() if approved.any() else 0.0,
+        # same value assumptions as the second-look training scripts
+        "Expected profit": float(
+            (approved & repaid).sum() * REPAID_VALUE + (approved & ~repaid).sum() * DEFAULT_COST
+        ),
+        "Repayers approved: established": established,
+        "Repayers approved: thin-file": thin_file,
+        "Inclusion gap": established - thin_file,
+    }
+
+
+def pipeline_approved(frame: pd.DataFrame, model: str, cutoff: float) -> pd.Series:
+    """Baseline approvals plus the referred thin-file applicants the second look approves."""
+    return frame["first_pass_approve"] | (frame["referred"] & (frame[f"p_{model}"] < cutoff))
+
+
+def build_policies(
+    frame: pd.DataFrame, model: str, second_cutoff: float
+) -> tuple[dict[str, pd.Series], float | None]:
+    """Baseline, pipeline and benchmark approvals, plus the benchmark's implied logistic cutoff.
+
+    The benchmark approves as many extra referred thin-file applicants as the second
+    look does, but picks them by their logistic probability: no new model, only a
+    looser baseline cutoff for thin-file applicants.
+    """
+    baseline = frame["first_pass_approve"]
+    pipeline = pipeline_approved(frame, model, second_cutoff)
+    extra = int((pipeline & ~baseline).sum())
+    looser_ids = frame.loc[frame["referred"], f"pd_{BASELINE}"].nsmallest(extra).index
+    looser = baseline.copy()
+    looser.loc[looser_ids] = True
+    implied_cutoff = float(frame.loc[looser_ids, f"pd_{BASELINE}"].max()) if extra else None
+    policies = {
+        POLICY_BASELINE: baseline,
+        POLICY_PIPELINE: pipeline,
+        POLICY_LOOSER: looser,
+    }
+    return policies, implied_cutoff
+
+
+def score_second_look(model: str, raw_row: pd.DataFrame, artifact: dict) -> float:
+    """Calibrated second-look probability of default, scored with the training code's prep."""
+    features, _, _ = get_features_target_segment(raw_row)
+    if model == "second_look_lightgbm":
+        features = features.drop(columns=artifact.get("excluded_features", []), errors="ignore")
+        prepared = apply_prep(features, artifact["prep_rules"])
+        # the final model is trained without a validation set, so best_iteration is stored separately
+        raw = artifact["model"].predict(prepared, num_iteration=artifact["best_iteration"])
+        return float(artifact["calibrator"].predict(raw)[0])
+    if model == "second_look_random_forest":
+        # imported here so a missing training dependency only turns off live scoring; this
+        # module puts models/ on the path that its own logistic_baseline import needs
+        from models.train_second_look_random_forest import apply_calibrator
+        from models.train_second_look_random_forest import prep as random_forest_prep
+
+        prepared = random_forest_prep(
+            features, artifact["encoder"], artifact["dropped_columns"], artifact["edu_map"]
+        )
+        raw = artifact["model"].predict_proba(prepared[artifact["feature_columns"]])[:, 1]
+        return float(apply_calibrator(artifact["calibration_method"], artifact["calibrator"], raw)[0])
+    raise ValueError(f"Unknown second-look model: {model}")
+
+
 @st.cache_resource
-def load_models(model_names: tuple[str, ...]) -> tuple[dict, dict]:
+def load_models(model_names: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, str]]:
     """Load packaged models without allowing an optional model to crash the app."""
-    loaded = {}
-    errors = {}
+    loaded: dict[str, Any] = {}
+    errors: dict[str, str] = {}
     for model_name in model_names:
         filenames = ARTIFACT_SPECS.get(model_name)
         if filenames is None:
@@ -165,20 +311,10 @@ def load_applicants(case_ids: tuple) -> pd.DataFrame:
     return features[features["case_id"].isin(case_ids)].set_index("case_id")
 
 
-def apply_lightgbm_prep(features: pd.DataFrame, prep_rules: dict) -> pd.DataFrame:
-    """Apply the preprocessing rules stored with the LightGBM artifact."""
-    prepared = features.reindex(columns=prep_rules["feature_columns"]).copy()
-    for column in prepared.select_dtypes(include="bool").columns:
-        prepared[column] = prepared[column].astype(int)
-    for column, categories in prep_rules["categories_by_column"].items():
-        prepared[column] = pd.Categorical(prepared[column], categories=categories)
-    return prepared.drop(columns=prep_rules["constant_columns"], errors="ignore")
-
-
 def score_applicant(
     case_id: int,
     feature_rows: pd.DataFrame,
-    loaded_models: dict,
+    loaded_models: dict[str, Any],
     model_names: list[str],
     predictions: pd.DataFrame,
 ) -> tuple[dict, dict]:
@@ -189,33 +325,19 @@ def score_applicant(
     if not feature_rows.empty and case_id in feature_rows.index:
         raw_row = feature_rows.loc[[case_id]].reset_index()
 
-    if "logistic_regression" in loaded_models and raw_row is not None:
+    if BASELINE in loaded_models and raw_row is not None:
         try:
-            artifact = loaded_models["logistic_regression"]
-            if isinstance(artifact, dict) and "preprocessor" in artifact:
+            artifact = loaded_models[BASELINE]
+            # dict artifacts come from logistic_baseline.py; a missing preprocessor
+            # raises here and falls back to the saved probability
+            if isinstance(artifact, dict):
                 scored = score_dataframe(raw_row, artifact)
-                results["logistic_regression"] = float(
-                    scored.iloc[0]["predicted_default_probability"]
-                )
+                results[BASELINE] = float(scored.iloc[0]["predicted_default_probability"])
             else:
                 features, _, _ = get_features_target_segment(raw_row)
-                results["logistic_regression"] = float(
-                    artifact.predict_proba(features)[0, 1]
-                )
+                results[BASELINE] = float(artifact.predict_proba(features)[0, 1])
         except Exception as error:
-            errors["logistic_regression"] = f"Packaged scoring failed: {error}"
-
-    if "lightgbm" in loaded_models and raw_row is not None:
-        try:
-            artifact = loaded_models["lightgbm"]
-            features, _, _ = get_features_target_segment(raw_row)
-            prepared = apply_lightgbm_prep(features, artifact["prep_rules"])
-            booster = artifact["model"]
-            results["lightgbm"] = float(
-                booster.predict(prepared, num_iteration=booster.best_iteration)[0]
-            )
-        except Exception as error:
-            errors["lightgbm"] = f"Packaged scoring failed: {error}"
+            errors[BASELINE] = f"Packaged scoring failed: {error}"
 
     saved_row = predictions.loc[predictions["case_id"] == case_id].iloc[0]
     for model_name in model_names:
@@ -233,18 +355,39 @@ except (OSError, ValueError, pd.errors.ParserError) as error:
     st.error(f"Prediction files could not be loaded: {error}")
     st.stop()
 
-if preds is None:
+if preds is None or not STAGE1_PREDICTIONS.is_file():
     st.warning(
-        f"No holdout prediction files were found in `{PREDICTIONS_DIR}`. Run "
-        "`python models/logistic_baseline.py` and/or "
-        "`python notebooks/train_lightgbm.py` first."
+        f"No baseline holdout predictions were found in `{PREDICTIONS_DIR}`. "
+        "Run `python models/logistic_baseline.py` first."
     )
     st.stop()
 
-models = [column.removeprefix("pd_") for column in preds if column.startswith("pd_")]
+# column labels are typed as Hashable, so make them str before using string methods
+models = [
+    column.removeprefix("pd_")
+    for column in map(str, preds.columns)
+    if column.startswith("pd_")
+]
+
+try:
+    routes, second_looks, second_look_problems = load_routes()
+except (OSError, ValueError, pd.errors.ParserError) as error:
+    st.error(f"Baseline routes or second-look predictions could not be loaded: {error}")
+    st.stop()
+preds = preds.merge(routes, on="case_id", how="left", validate="one_to_one")
+if preds["first_pass_approve"].isna().any():
+    st.error(f"`{STAGE1_PREDICTIONS.name}` does not cover every holdout applicant.")
+    st.stop()
+
+
+def show_missing_second_looks() -> None:
+    for name, message in second_look_problems.items():
+        st.caption(f"{label(name)} not shown: {message}")
+
+
 st.caption(f"Testing on {len(preds):,} held-out applicants (weeks 76-91)")
 
-PAGES = ["Model performance", "Approval decision", "Score an applicant"]
+PAGES = ["Business impact", "Score an applicant", "Model performance"]
 st.session_state.setdefault("page", PAGES[0])
 
 
@@ -263,122 +406,224 @@ for name in PAGES:
     )
 page = st.session_state["page"]
 
-st.session_state.setdefault("threshold_val", 0.2)
+
+def stage1_settings() -> tuple[float | None, float]:
+    """The baseline's approval threshold and the default-rate limit, from its artifact."""
+    loaded, _ = load_models((BASELINE,))
+    logistic = loaded.get(BASELINE)
+    if not isinstance(logistic, dict):
+        return None, DEFAULT_RATE_LIMIT
+    threshold = float(logistic["stage1_threshold"]) if "stage1_threshold" in logistic else None
+    assumptions = logistic.get("policy_assumptions") or {}
+    limit = float(assumptions.get("max_approved_default_rate", DEFAULT_RATE_LIMIT))
+    return threshold, limit
 
 
-def threshold_slider() -> float:
+def recommended_cutoff(model: str) -> float:
+    """The cutoff the training script picked on weeks 73-75 within the default limit."""
+    loaded, _ = load_models((model,))
+    artifact = loaded.get(model) or {}
+    return float(artifact.get("second_look_cutoff", DEFAULT_SECOND_CUTOFF))
+
+
+def current_cutoff(model: str) -> float:
+    """The cutoff chosen on the Business impact page, or the recommended one."""
+    return float(st.session_state.get(f"cutoff_{model}", recommended_cutoff(model)))
+
+
+def second_cutoff_slider(model: str) -> float:
+    key = f"cutoff_{model}"
+    st.session_state.setdefault(key, recommended_cutoff(model))
     value = st.slider(
-        "Approve if predicted probability of default is below",
+        f"Approve a thin-file applicant the baseline turned down if the {short_label(model)} "
+        "second look's chance of default is below",
         0.0,
         1.0,
         step=0.01,
-        value=st.session_state["threshold_val"],
+        value=st.session_state[key],
     )
-    st.session_state["threshold_val"] = value
+    st.session_state[key] = value
     return value
 
 
-if page == "Model performance":
-    segments = {
-        "All": preds.index == preds.index,
-        "Established": preds["is_thin_file"] == 0,
-        "Thin-file": preds["is_thin_file"] == 1,
-    }
-    rows = []
-    for segment_name, mask in segments.items():
-        for model_name in models:
-            target = preds.loc[mask, "target"]
-            probability = preds.loc[mask, f"pd_{model_name}"]
-            rows.append(
-                {
-                    "Segment": segment_name,
-                    "Model": label(model_name),
-                    "ROC-AUC": roc_auc_score(target, probability),
-                    "LogLoss": log_loss(target, probability),
-                    "Brier": brier_score_loss(target, probability),
-                }
-            )
-    scores = pd.DataFrame(rows)
+def money(value: float) -> str:
+    sign = "-" if value < 0 else ""
+    return f"{sign}${abs(value):,.0f}"
 
-    st.subheader("Scores")
-    segment = st.radio("Segment", list(segments), horizontal=True)
-    st.dataframe(
-        scores[scores["Segment"] == segment]
-        .drop(columns="Segment")
-        .set_index("Model")
-        .style.format("{:.4f}")
+
+def money_md(value: float) -> str:
+    """money() for Markdown text: Streamlit reads text between two $ signs as LaTeX math."""
+    return money(value).replace("$", "\\$")
+
+
+def best_pipeline_card(title: str, rule: str, stats: list[tuple[str, str]]) -> str:
+    """HTML for the green "best pipeline" box: a large title, one rule line and a stats line.
+
+    stats holds (value, label) pairs, shown inline with the value in bold. The green is
+    translucent so the box reads in both light and dark themes. Use &#36; for dollar
+    signs: st.markdown would read text between two $ signs as LaTeX.
+    """
+    stats_line = "".join(
+        f'<span style="margin-right:28px;white-space:nowrap;">'
+        f'<b style="font-size:1.25rem;">{value}</b> {stat_label}</span>'
+        for value, stat_label in stats
     )
+    html = f"""
+<div style="background:rgba(33,195,84,0.10);border:1px solid rgba(33,195,84,0.45);
+            border-radius:8px;padding:14px 18px;margin-bottom:12px;">
+  <div style="font-size:1.6rem;font-weight:700;line-height:1.3;">{title}</div>
+  <div style="margin:2px 0 10px;">{rule}</div>
+  <div style="line-height:1.8;">{stats_line}</div>
+</div>
+"""
+    # one line: Markdown would turn indented HTML lines into code blocks
+    return " ".join(html.split())
 
-    if BASELINE in models and len(models) > 1:
-        baseline = scores[
-            (scores["Segment"] == segment) & (scores["Model"] == label(BASELINE))
-        ].iloc[0]
-        columns = st.columns(len(models) - 1)
-        for column, model_name in zip(
-            columns, [name for name in models if name != BASELINE]
-        ):
-            row = scores[
-                (scores["Segment"] == segment)
-                & (scores["Model"] == label(model_name))
-            ].iloc[0]
-            column.metric(
-                f"{label(model_name)} ROC-AUC vs. baseline",
-                f"{row['ROC-AUC']:.4f}",
-                f"{row['ROC-AUC'] - baseline['ROC-AUC']:+.4f}",
-            )
 
-    left, _ = st.columns(2)
-    with left:
-        st.subheader("ROC curve")
-        mask = segments[segment]
-        figure, axis = plt.subplots(figsize=(5, 4))
-        for model_name in models:
-            false_positive_rate, true_positive_rate, _ = roc_curve(
-                preds.loc[mask, "target"], preds.loc[mask, f"pd_{model_name}"]
-            )
-            axis.plot(false_positive_rate, true_positive_rate, label=label(model_name))
-        axis.plot([0, 1], [0, 1], "--", color="lightgray")
-        axis.set_xlabel("False positive rate")
-        axis.set_ylabel("True positive rate")
-        axis.legend()
-        st.pyplot(figure)
-        plt.close(figure)
+if page == "Business impact":
+    st.subheader("Profit and fairness: baseline vs. baseline + second look")
+    if not second_looks:
+        for message in second_look_problems.values():
+            st.warning(message)
+        st.stop()
 
-elif page == "Approval decision":
-    st.subheader("Approval decision")
-    threshold = threshold_slider()
-    st.caption(
-        "This view approves applicants whose predicted probability of default is "
-        f"below {threshold:.0%}."
-    )
-    repaid = preds["target"] == 0
-    rows = []
-    for model_name in models:
-        approved = preds[f"pd_{model_name}"] < threshold
-        established = approved[repaid & (preds["is_thin_file"] == 0)].mean()
-        thin_file = approved[repaid & (preds["is_thin_file"] == 1)].mean()
-        rows.append(
-            {
-                "Model": label(model_name),
-                "Approval rate": approved.mean(),
-                "Default rate (approved)": (
-                    preds.loc[approved, "target"].mean() if approved.any() else 0.0
+    _, rate_limit = stage1_settings()
+    baseline = policy_summary(preds, preds["first_pass_approve"], POLICY_BASELINE)
+
+    def pipeline_at(model: str, cutoff: float, frame: pd.DataFrame = preds) -> dict:
+        return policy_summary(frame, pipeline_approved(frame, model, cutoff), POLICY_PIPELINE)
+
+    # each pipeline at the cutoff its training script picked on earlier applicants
+    recommended = {name: pipeline_at(name, recommended_cutoff(name)) for name in second_looks}
+    best_model = max(recommended, key=lambda name: recommended[name]["Expected profit"])
+    best = recommended[best_model]
+    best_extra_profit = best["Expected profit"] - baseline["Expected profit"]
+    st.markdown(
+        best_pipeline_card(
+            title=f"Baseline + {short_label(best_model)} second look",
+            rule=(
+                f"Approve thin-file applicants the baseline turns down when the "
+                f"{short_label(best_model).lower()} puts their chance of default below "
+                f"<b>{recommended_cutoff(best_model):.0%}</b>."
+            ),
+            stats=[
+                (f"+{money(best_extra_profit).replace('$', '&#36;')}", "extra profit"),
+                (
+                    f"{baseline['Inclusion gap'] * 100:.1f} &rarr; {best['Inclusion gap'] * 100:.1f} pts",
+                    "fairness gap",
                 ),
-                "Repayers approved: established": established,
-                "Repayers approved: thin-file": thin_file,
-                "Inclusion gap": established - thin_file,
+                (f"{best['Default rate (approved)']:.2%}", "default rate"),
+                (f"+{best['Approved'] - baseline['Approved']:,}", "extra loans"),
+            ],
+        ),
+        unsafe_allow_html=True,
+    )
+
+    comparison = pd.DataFrame(
+        [
+            {
+                "Policy": "Baseline",
+                "Second-look cutoff": "-",
+                "Extra profit vs. baseline": 0.0,
+                "Fairness gap (pts)": baseline["Inclusion gap"] * 100,
+                "Default rate of approved loans": baseline["Default rate (approved)"],
+            },
+            *[
+                {
+                    "Policy": f"Baseline + {short_label(name)} second look",
+                    "Second-look cutoff": f"{recommended_cutoff(name):.0%}",
+                    "Extra profit vs. baseline": summary["Expected profit"] - baseline["Expected profit"],
+                    "Fairness gap (pts)": summary["Inclusion gap"] * 100,
+                    "Default rate of approved loans": summary["Default rate (approved)"],
+                }
+                for name, summary in recommended.items()
+            ],
+        ]
+    ).set_index("Policy")
+    st.dataframe(
+        comparison.style.format(
+            {
+                "Extra profit vs. baseline": "${:,.0f}",
+                "Fairness gap (pts)": "{:.1f}",
+                "Default rate of approved loans": "{:.2%}",
             }
         )
-    st.dataframe(pd.DataFrame(rows).set_index("Model").style.format("{:.1%}"))
+    )
     st.caption(
-        "Inclusion gap = approval rate among applicants who repaid, established "
-        "minus thin-file. Closer to 0 is fairer."
+        "Fairness gap: how much less often thin-file applicants who repay get approved "
+        "than established applicants who repay. 0 = equal."
+    )
+    show_missing_second_looks()
+
+    st.divider()
+    if len(second_looks) > 1:
+        model = st.radio(
+            "Try other cutoffs for",
+            second_looks,
+            index=second_looks.index(best_model),
+            format_func=lambda name: f"{short_label(name)} second look",
+            horizontal=True,
+        )
+    else:
+        model = second_looks[0]
+    second_cutoff = second_cutoff_slider(model)
+    current = pipeline_at(model, second_cutoff)
+    extra_profit = current["Expected profit"] - baseline["Expected profit"]
+    extra_loans = current["Approved"] - baseline["Approved"]
+    columns = st.columns(3)
+    columns[0].metric(
+        "Extra profit vs. baseline",
+        f"{'+' if extra_profit >= 0 else ''}{money(extra_profit)}",
+        f"{extra_loans:,} extra loans approved",
+        delta_color="off",
+    )
+    columns[1].metric(
+        "Fairness gap",
+        f"{current['Inclusion gap'] * 100:.1f} pts",
+        f"{(current['Inclusion gap'] - baseline['Inclusion gap']) * 100:+.1f} pts vs. baseline",
+        delta_color="inverse",
+    )
+    columns[2].metric(
+        "Default rate of approved loans",
+        f"{current['Default rate (approved)']:.2%}",
+        f"{(current['Default rate (approved)'] - rate_limit) * 100:+.2f} pts vs. {rate_limit:.0%} limit",
+        delta_color="inverse",
+    )
+
+    # profit and fairness across cutoffs, so the trade-off is visible at a glance
+    # 10-28%: below 10% almost nobody is approved; above 28% profit falls steeply
+    cutoffs = np.round(np.arange(0.10, 0.281, 0.01), 2)
+    sweep = [pipeline_at(model, cutoff) for cutoff in cutoffs]
+    profit_by_cutoff = [(row["Expected profit"] - baseline["Expected profit"]) / 1e6 for row in sweep]
+    gap_by_cutoff = [row["Inclusion gap"] * 100 for row in sweep]
+
+    figure, (profit_axis, gap_axis) = plt.subplots(1, 2, figsize=(10, 3.2))
+    for axis, values, title in (
+        (profit_axis, profit_by_cutoff, "Extra profit vs. baseline ($M)"),
+        (gap_axis, gap_by_cutoff, "Fairness gap (pts, lower is fairer)"),
+    ):
+        axis.plot(cutoffs * 100, values)
+        axis.axvline(second_cutoff * 100, color="gray", linestyle=":", label="Your cutoff")
+        axis.set_title(title, fontsize=10)
+        axis.set_xlabel(f"{short_label(model)} second-look cutoff (%)")
+    profit_axis.axhline(0, color="lightgray", linewidth=1)
+    gap_axis.axhline(baseline["Inclusion gap"] * 100, color="lightgray", linewidth=1)
+    profit_axis.legend(fontsize=8)
+    st.pyplot(figure)
+    plt.close(figure)
+    st.caption(
+        f"Profit assumes {money_md(REPAID_VALUE)} per repaid loan and {money_md(DEFAULT_COST)} "
+        "per default."
     )
 
 elif page == "Score an applicant":
     st.subheader("Score an applicant")
-    threshold = threshold_slider()
     candidates = preds.groupby("is_thin_file").head(200)
+    if second_looks:
+        # make sure there are thin-file applicants who actually reach the second look
+        candidates = pd.concat(
+            [candidates, preds.loc[preds["referred"]].head(200)]
+        ).drop_duplicates("case_id")
     loaded_models, model_load_errors = load_models(tuple(models))
     feature_rows = load_applicants(tuple(candidates["case_id"]))
 
@@ -398,6 +643,9 @@ elif page == "Score an applicant":
     pool = candidates[
         candidates["is_thin_file"] == int(applicant_type == "Thin-file")
     ]
+    if second_looks and applicant_type == "Thin-file":
+        if st.checkbox("Only applicants the baseline turned down", value=True):
+            pool = pool[pool["referred"]]
     case_id = st.selectbox("Applicant (case_id)", pool["case_id"])
     target_by_case = pool.set_index("case_id")["target"]
     outcome = "defaulted" if bool(target_by_case.at[case_id]) else "repaid"
@@ -411,20 +659,156 @@ elif page == "Score an applicant":
             f"{label(model_name)} {message} Using its saved holdout probability instead."
         )
 
-    columns = st.columns(len(probabilities))
-    for column, (model_name, probability) in zip(columns, probabilities.items()):
-        if model_name == BASELINE:
-            decision = (
-                "Approve full loan"
-                if probability < threshold
-                else "Send to second look"
+    stage1_threshold, _ = stage1_settings()
+    applicant = preds.loc[preds["case_id"] == case_id].iloc[0]
+    baseline_approves = bool(applicant["first_pass_approve"])
+    p_baseline = probabilities[BASELINE]
+    threshold_text = f" (approves below {stage1_threshold:.1%})" if stage1_threshold else ""
+
+    columns = st.columns(1 + len(second_looks))
+    columns[0].metric(
+        f"{POLICY_BASELINE}{threshold_text}",
+        f"{p_baseline:.1%} chance of default",
+        "Approve" if baseline_approves else "Decline",
+        delta_color="normal" if baseline_approves else "inverse",
+    )
+    for column, model in zip(columns[1:], second_looks):
+        title = f"Baseline + {short_label(model)} second look"
+        if baseline_approves:
+            column.metric(title, f"{p_baseline:.1%} chance of default", "Approve (no second look needed)")
+            continue
+        if not applicant["is_thin_file"]:
+            column.metric(
+                title,
+                f"{p_baseline:.1%} chance of default",
+                "Decline (second look is for thin-file applicants)",
+                delta_color="inverse",
             )
-        else:
-            decision = "Approve" if probability < threshold else "Decline"
+            continue
+        # score live from the packaged model; fall back to the saved holdout probability
+        p_second = float(applicant[f"p_{model}"])
+        second_model, second_errors = load_models((model,))
+        if model in second_model and case_id in feature_rows.index:
+            try:
+                p_second = score_second_look(
+                    model, feature_rows.loc[[case_id]].reset_index(), second_model[model]
+                )
+            except Exception as error:
+                st.info(
+                    f"{label(model)} packaged scoring failed: {error} "
+                    "Using its saved holdout probability instead."
+                )
+        elif model in second_errors:
+            st.info(
+                f"{label(model)} packaged scoring is unavailable "
+                f"({second_errors[model]}) Using its saved holdout probability instead."
+            )
+        cutoff = current_cutoff(model)
+        second_approves = p_second < cutoff
         column.metric(
-            label(model_name),
-            f"{probability:.1%} chance of default",
-            decision,
-            delta_color="normal" if probability < threshold else "inverse",
+            f"{title} (approves below {cutoff:.0%})",
+            f"{p_second:.1%} chance of default (second look)",
+            "Approve on second look" if second_approves else "Decline",
+            delta_color="normal" if second_approves else "inverse",
         )
-    st.caption(f"The decision view uses the threshold shown above ({threshold:.0%}).")
+    show_missing_second_looks()
+
+elif page == "Model performance":
+    st.subheader("Model performance where the policies differ")
+    if not second_looks:
+        for message in second_look_problems.values():
+            st.warning(message)
+        st.stop()
+
+    referred = preds["referred"]
+    group = preds.loc[referred]
+    st.caption(
+        f"Only the {int(referred.sum()):,} thin-file holdout applicants the baseline turns down: "
+        "the only applicants the second-look models score. Everyone else gets the same "
+        "logistic regression decision under every policy."
+    )
+    model_columns = {BASELINE: f"pd_{BASELINE}", **{name: f"p_{name}" for name in second_looks}}
+    scores = pd.DataFrame(
+        [
+            {
+                "Model": label(name),
+                "ROC-AUC": roc_auc_score(group["target"], group[column]),
+                "LogLoss": log_loss(group["target"], group[column], labels=[0, 1]),
+                "Brier": brier_score_loss(group["target"], group[column]),
+            }
+            for name, column in model_columns.items()
+        ]
+    ).set_index("Model")
+    st.dataframe(scores.style.format("{:.4f}"))
+    auc_by_model: dict = scores["ROC-AUC"].to_dict()
+    for column, name in zip(st.columns(len(second_looks)), second_looks):
+        column.metric(
+            f"{label(name)} ROC-AUC vs. baseline",
+            f"{auc_by_model[label(name)]:.4f}",
+            f"{auc_by_model[label(name)] - auc_by_model[label(BASELINE)]:+.4f}",
+        )
+    st.caption(
+        "ROC-AUC: how well each model ranks defaulters above repayers (higher is better). "
+        "LogLoss and Brier: how accurate the probabilities are (lower is better)."
+    )
+    show_missing_second_looks()
+
+    left, _ = st.columns(2)
+    with left:
+        st.subheader("ROC curve")
+        figure, axis = plt.subplots(figsize=(5, 4))
+        for name, column in model_columns.items():
+            false_positive_rate, true_positive_rate, _ = roc_curve(group["target"], group[column])
+            axis.plot(false_positive_rate, true_positive_rate, label=label(name))
+        axis.plot([0, 1], [0, 1], "--", color="lightgray")
+        axis.set_xlabel("False positive rate")
+        axis.set_ylabel("True positive rate")
+        axis.legend()
+        st.pyplot(figure)
+        plt.close(figure)
+
+    # benchmark: is the new model what helps, or just a second cutoff for thin-file applicants?
+    st.subheader("Does a second-look model beat just loosening the baseline's cutoff?")
+    baseline_profit = policy_summary(preds, preds["first_pass_approve"], POLICY_BASELINE)["Expected profit"]
+    benchmark_rows = []
+    for name in second_looks:
+        cutoff = current_cutoff(name)
+        policies, implied_cutoff = build_policies(preds, name, cutoff)
+        model_extra = policies[POLICY_PIPELINE] & ~policies[POLICY_BASELINE]
+        looser_extra = policies[POLICY_LOOSER] & ~policies[POLICY_BASELINE]
+        benchmark_rows.append(
+            {
+                "Second-look model": f"{short_label(name)} (cutoff {cutoff:.0%})",
+                "Extra loans": int(model_extra.sum()),
+                "Extra profit: model's picks": policy_summary(
+                    preds, policies[POLICY_PIPELINE], POLICY_PIPELINE
+                )["Expected profit"] - baseline_profit,
+                "Extra profit: baseline's own picks": policy_summary(
+                    preds, policies[POLICY_LOOSER], POLICY_LOOSER
+                )["Expected profit"] - baseline_profit,
+                "Default rate: model's picks": (
+                    preds.loc[model_extra, "target"].mean() if model_extra.any() else 0.0
+                ),
+                "Default rate: baseline's picks": (
+                    preds.loc[looser_extra, "target"].mean() if looser_extra.any() else 0.0
+                ),
+            }
+        )
+    st.dataframe(
+        pd.DataFrame(benchmark_rows)
+        .set_index("Second-look model")
+        .style.format(
+            {
+                "Extra loans": "{:,}",
+                "Extra profit: model's picks": "${:,.0f}",
+                "Extra profit: baseline's own picks": "${:,.0f}",
+                "Default rate: model's picks": "{:.1%}",
+                "Default rate: baseline's picks": "{:.1%}",
+            }
+        )
+    )
+    st.caption(
+        "For each model, the baseline approves the same number of extra thin-file applicants "
+        "with no new model, picking the ones it rates least risky. If its picks do as well, "
+        "the gain comes from giving thin-file applicants a second cutoff, not from the model."
+    )
