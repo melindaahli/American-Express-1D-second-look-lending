@@ -293,9 +293,9 @@ if page == "Model performance":
                 {
                     "Segment": segment_name,
                     "Model": label(model_name),
-                    "ROC-AUC ↑": roc_auc_score(target, probability),
-                    "LogLoss ↓": log_loss(target, probability),
-                    "Brier ↓": brier_score_loss(target, probability),
+                    "ROC-AUC": roc_auc_score(target, probability),
+                    "LogLoss": log_loss(target, probability),
+                    "Brier": brier_score_loss(target, probability),
                 }
             )
     scores = pd.DataFrame(rows)
@@ -323,8 +323,8 @@ if page == "Model performance":
             ].iloc[0]
             column.metric(
                 f"{label(model_name)} ROC-AUC vs. baseline",
-                f"{row['ROC-AUC ↑']:.4f}",
-                f"{row['ROC-AUC ↑'] - baseline['ROC-AUC ↑']:+.4f}",
+                f"{row['ROC-AUC']:.4f}",
+                f"{row['ROC-AUC'] - baseline['ROC-AUC']:+.4f}",
             )
 
     left, _ = st.columns(2)
