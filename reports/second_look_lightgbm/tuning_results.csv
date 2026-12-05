@@ -1,0 +1,5 @@
+candidate,params,best_iteration,selection_logloss,selection_roc_auc,selected
+0,{},28,0.6062953473831654,0.6407007221547241,True
+1,"{'num_leaves': 15, 'min_child_samples': 100}",20,0.608320516845921,0.6404844340846109,False
+2,"{'num_leaves': 31, 'min_child_samples': 100, 'lambda_l2': 5.0}",16,0.6091799321824463,0.6430975949790453,False
+3,"{'learning_rate': 0.03, 'num_leaves': 31, 'min_child_samples': 100}",28,0.6093948357795899,0.6406484632028724,False

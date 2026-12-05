@@ -1,0 +1,20 @@
+{
+  "train_referrals":82861,
+  "early_stop_referrals":6661,
+  "candidate_selection_referrals":3278,
+  "calibration_referrals":5125,
+  "policy_validation_referrals":4944,
+  "holdout_referrals":26248,
+  "selected_params":"{}",
+  "selected_iteration":28,
+  "selected_second_cutoff":0.2,
+  "reference_second_cutoff":0.2,
+  "max_approved_default_rate":0.1,
+  "stage1_threshold":0.2140209079,
+  "train_route_weeks":"24-63",
+  "early_stop_weeks":"64-67",
+  "candidate_selection_weeks":"68-69",
+  "calibration_weeks":"70-72",
+  "policy_validation_weeks":"73-75",
+  "holdout_weeks":"76-91"
+}
