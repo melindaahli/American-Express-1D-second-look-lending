@@ -20,17 +20,19 @@
     "holdout": 26248,
     "score": 30181
   },
-  "quick": true,
+  "quick": false,
   "settings": {
     "n_estimators": 300,
     "max_depth": null,
-    "min_samples_leaf": 100,
+    "min_samples_leaf": 500,
     "max_features": "sqrt"
   },
   "calibration_method": "sigmoid",
-  "max_approved_default_rate": 0.1,
-  "selected_second_cutoff": 0.18,
-  "most_profitable_second_cutoff": 0.2,
+  "max_approved_default_rate": 0.103,
+  "thin_file_drift_per_week": -0.008592549106486902,
+  "inclusion_penalty_per_point": 50000,
+  "selected_second_cutoff": 0.205,
+  "most_profitable_second_cutoff": 0.26,
   "all_applicants_rows": false,
   "versions": {
     "numpy": "2.5.3",

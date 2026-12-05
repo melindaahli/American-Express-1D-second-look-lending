@@ -34,15 +34,22 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from drift import drift_adjust, fit_thin_file_drift
 from logistic_baseline import apply_calibrator, fit_calibrator
+from policy import (
+    INCLUSION_PENALTY_PER_POINT, MAX_APPROVED_DEFAULT_RATE, SELECTION_DEFAULT_RATE,
+    inclusive_profit_score, pick_policy_cutoff,
+)
 from predict_logistic import score_dataframe
 from splits import SEGMENT, get_features_target_segment, make_splits
 from train_random_forest import (
     ARTIFACTS_DIR, BOOL_COLS, CUTOFF, DEFAULT_SETTINGS, EXCLUDED_COLS, FEATURES_DIR, PREDICTIONS_DIR,
-    PROFIT_DEFAULT, PROFIT_REPAID, ROOT_DIR, SWEEP_CUTOFFS, fit_forest, tune,
+    PROFIT_DEFAULT, PROFIT_REPAID, ROOT_DIR, fit_forest, tune,
 )
 
 REPORTS_DIR = ROOT_DIR / "reports" / "second_look_random_forest"
+# second cutoffs tried for the referred applicants, in half-point steps
+SECOND_LOOK_CUTOFFS = np.round(np.arange(0.10, 0.4001, 0.005), 3)
 LOGISTIC_FILE = ARTIFACTS_DIR / "logistic_pipeline.joblib"
 ALL_APPLICANTS_FILE = PREDICTIONS_DIR / "random_forest_holdout.csv"
 # description_5085714M is always MISSING for thin-file applicants so only these two
@@ -112,7 +119,7 @@ def prep(X: pd.DataFrame, encoder: OneHotEncoder, dead: list, edu_map: dict) -> 
     X = X.drop(columns=[col for col in dead + EXCLUDED_COLS if col in X.columns])
     X["education_ordinal"] = X["education_927M"].map(edu_map).fillna(-1).astype(float)
     onehot = pd.DataFrame(
-        encoder.transform(X[TEXT_COLS]),
+        np.asarray(encoder.transform(X[TEXT_COLS])),   # sparse_output=False, so already dense
         columns=encoder.get_feature_names_out(TEXT_COLS),
         index=X.index,
     )
@@ -161,33 +168,33 @@ def two_stage(table: pd.DataFrame, second_cutoff: float) -> dict:
     repaid = y == 0
     established_ok = approved[repaid & ~thin].mean()
     thin_ok = approved[repaid & thin].mean()
+    profit = float(np.where(y[approved] == 1, PROFIT_DEFAULT, PROFIT_REPAID).sum())
     return {
         "second_cutoff": second_cutoff,
         "rows": int(len(table)),
         "approved_count": int(approved.sum()),
         "approval_rate": float(approved.mean()),
         "default_rate_of_approved": float(y[approved].mean()),
-        "expected_profit": float(np.where(y[approved] == 1, PROFIT_DEFAULT, PROFIT_REPAID).sum()),
+        "expected_profit": profit,
         "established_repayers_approved": float(established_ok),
         "thin_file_repayers_approved": float(thin_ok),
         "inclusion_gap": float(established_ok - thin_ok),
         "rescued": int(rescued.sum()),
         "rescued_default_rate": float(y[rescued].mean()) if rescued.any() else np.nan,
         "rescued_from_stage1_tie": int((rescued & table["stage1_tie"].to_numpy()).sum()),
+        "inclusive_profit_score": float(inclusive_profit_score(profit, established_ok - thin_ok)),
     }
 
 
 def cutoff_sweep(table: pd.DataFrame) -> pd.DataFrame:
-    return pd.DataFrame([two_stage(table, cutoff) for cutoff in (0.0, *SWEEP_CUTOFFS)])   # 0 = stage 1 only
+    return pd.DataFrame([two_stage(table, cutoff) for cutoff in (0.0, *SECOND_LOOK_CUTOFFS)])   # 0 = stage 1 only
 
 
 def pick_cutoff(sweep: pd.DataFrame, max_default_rate: float) -> float:
-    allowed = sweep[sweep["default_rate_of_approved"] <= max_default_rate]
-    if allowed.empty:
-        return 0.0
-    best = allowed.sort_values(["expected_profit", "inclusion_gap", "second_cutoff"],
-                               ascending=[False, True, True]).iloc[0]
-    return float(best["second_cutoff"])
+    """Highest Inclusive Profit Score under max_default_rate, never below stage 1's profit."""
+    stage1_profit = float(sweep.loc[sweep["second_cutoff"] == 0, "expected_profit"].iloc[0])
+    picked = pick_policy_cutoff(sweep, stage1_profit, max_default_rate)
+    return 0.0 if picked is None else picked
 
 
 def final_table(table: pd.DataFrame, second_cutoff: float) -> pd.DataFrame:
@@ -254,7 +261,7 @@ def main(quick: bool, max_default_rate: float | None) -> None:
 
     logistic = joblib.load(LOGISTIC_FILE)
     if max_default_rate is None:
-        max_default_rate = float(logistic["policy_assumptions"]["max_approved_default_rate"])
+        max_default_rate = SELECTION_DEFAULT_RATE   # picked inside the 10.5% ceiling
     limit = f"{max_default_rate * 100:g}%"
     stage1 = {name: stage1_decisions(splits[name], logistic) for name in ("tune", "holdout", "score")}
     p_all_applicants = forest_on_all_applicants(stage1["holdout"])
@@ -279,6 +286,9 @@ def main(quick: bool, max_default_rate: float | None) -> None:
     X_selection, y_selection, _ = get_features_target_segment(selection_referred)
     X_calibration, y_calibration, _ = get_features_target_segment(calibration_referred)
     X_cutoff, y_cutoff, _ = get_features_target_segment(cutoff_referred)
+    # these splits are labeled, so the target is never None here
+    assert y_train is not None and y_selection is not None
+    assert y_calibration is not None and y_cutoff is not None
     X_hold, _, _ = get_features_target_segment(hold_referred)
     X_score, _, _ = get_features_target_segment(score_referred)
 
@@ -312,28 +322,40 @@ def main(quick: bool, max_default_rate: float | None) -> None:
     # fitted on weeks 70-72 only
     calibrator = fit_calibrator(CALIBRATION, model.predict_proba(X_calibration)[:, 1], y_calibration)
 
+    # thin-file risk falls over time: learn the weekly trend from every labeled week before calibration
+    drift = fit_thin_file_drift(
+        pd.concat([splits["train"], splits["tune"][splits["tune"]["WEEK_NUM"] <= SELECTION_END_WEEK]])
+    )
+    print(f"\nThin-file default log-odds change per week: {drift['slope']:+.5f}")
+
+    def with_drift(p_calibrated: np.ndarray, referred: pd.DataFrame) -> np.ndarray:
+        return drift_adjust(p_calibrated, referred["WEEK_NUM"].to_numpy(), drift)
+
     # the limit counts all approved loans so this uses everyone in weeks 73-75
     p_cutoff_raw = model.predict_proba(X_cutoff)[:, 1]
-    p_cutoff = calibrate(p_cutoff_raw, calibrator)
+    p_cutoff = with_drift(calibrate(p_cutoff_raw, calibrator), cutoff_referred)
     cutoff_weeks = stage1["tune"][stage1["tune"]["WEEK_NUM"] > CALIBRATION_END_WEEK]
     cutoff_weeks = add_second_look(cutoff_weeks, cutoff_referred, p_cutoff_raw, p_cutoff)
     policy_thresholds = cutoff_sweep(cutoff_weeks)
     second_cutoff = pick_cutoff(policy_thresholds, max_default_rate)
-    profit_cutoff = pick_cutoff(policy_thresholds, 1.0)   # limit of 1 = no limit
+    profit_cutoff = pick_cutoff(policy_thresholds, 1.0)   # limit of 1 = no ceiling
     policy_thresholds["meets_default_rate_limit"] = policy_thresholds["default_rate_of_approved"] <= max_default_rate
     policy_thresholds["selected"] = policy_thresholds["second_cutoff"] == second_cutoff
     print(f"\nWeeks 73-75 at each second cutoff (limit {limit}, second cutoff 0 = stage 1 only):")
     print(policy_thresholds.round(4).to_string(index=False))
     picked = policy_thresholds[policy_thresholds["selected"]].iloc[0]
     print(f"stage 1 alone is at {policy_thresholds['default_rate_of_approved'].iloc[0]:.2%} on these weeks")
-    print(f"picked second cutoff: {second_cutoff:.2f} ({int(picked['rescued']):,} of the {len(cutoff_referred):,} "
-          f"referred get approved). Most profitable without the limit: {profit_cutoff:.2f}")
+    print(f"picked second cutoff: {second_cutoff:.3f} ({int(picked['rescued']):,} of the {len(cutoff_referred):,} "
+          f"referred get approved). Best without the ceiling: {profit_cutoff:.3f}")
     if not policy_thresholds["meets_default_rate_limit"].any():
         print(f"even stage 1 alone is over the {limit} limit on these weeks so the second look approves nobody")
 
     # only scoring the holdout from here on
     p_hold_raw = model.predict_proba(X_hold)[:, 1]
-    holdout = add_second_look(stage1["holdout"], hold_referred, p_hold_raw, calibrate(p_hold_raw, calibrator))
+    p_hold_undrifted = calibrate(p_hold_raw, calibrator)
+    holdout = add_second_look(stage1["holdout"], hold_referred, p_hold_raw,
+                              with_drift(p_hold_undrifted, hold_referred))
+    holdout_no_drift = add_second_look(stage1["holdout"], hold_referred, p_hold_raw, p_hold_undrifted)
     hold_scored = holdout[holdout["p_second"].notna()]
     y_hold = hold_scored["target"]
 
@@ -347,6 +369,8 @@ def main(quick: bool, max_default_rate: float | None) -> None:
         {"weeks": "76-91 holdout", "picked_here": "nothing", "version": "raw",
          **model_metrics(hold_scored["p_second_raw"].to_numpy(), y_hold)},
         {"weeks": "76-91 holdout", "picked_here": "nothing", "version": "calibrated",
+         **model_metrics(p_hold_undrifted, y_hold)},
+        {"weeks": "76-91 holdout", "picked_here": "nothing", "version": "calibrated + drift",
          **model_metrics(hold_scored["p_second"].to_numpy(), y_hold)},
     ])
     print("\nSettings used:", settings)
@@ -357,7 +381,8 @@ def main(quick: bool, max_default_rate: float | None) -> None:
     if p_all_applicants is not None:
         scorers["random forest trained on all applicants, calibrated"] = p_all_applicants[hold_scored.index]
     scorers["second look, raw"] = hold_scored["p_second_raw"].to_numpy()
-    scorers["second look, calibrated"] = hold_scored["p_second"].to_numpy()
+    scorers["second look, calibrated"] = p_hold_undrifted
+    scorers["second look, calibrated + drift"] = hold_scored["p_second"].to_numpy()
     comparison = pd.DataFrame([{"model": name, **model_metrics(p, y_hold)} for name, p in scorers.items()])
     # only the auc column is a fair comparison here
     comparison = comparison[["model", "rows", "auc", "default_rate", "mean_predicted_default", "calibration_gap"]]
@@ -371,7 +396,8 @@ def main(quick: bool, max_default_rate: float | None) -> None:
 
     two_stages = [
         {"policy": "stage 1 only", **two_stage(holdout, 0.0)},
-        {"policy": f"second look, cutoff from weeks 73-75 with the {limit} limit", **two_stage(holdout, second_cutoff)},
+        {"policy": f"second look, cutoff from weeks 73-75 (picked under {limit})", **two_stage(holdout, second_cutoff)},
+        {"policy": "same cutoff without the drift adjustment", **two_stage(holdout_no_drift, second_cutoff)},
         {"policy": f"second look, {CUTOFF:.0%} cutoff", **two_stage(holdout, CUTOFF)},
         {"policy": f"no second model, stage 1 score recalibrated for the referred, {CUTOFF:.0%} cutoff",
          **two_stage(no_second_model, CUTOFF)},
@@ -381,7 +407,7 @@ def main(quick: bool, max_default_rate: float | None) -> None:
         two_stages.append({"policy": f"random forest trained on all applicants alone, {CUTOFF:.0%} cutoff",
                            **two_stage(alone, 0.0)})
     two_stages = pd.DataFrame(two_stages)
-    two_stages["meets_default_rate_limit"] = two_stages["default_rate_of_approved"] <= max_default_rate
+    two_stages["meets_default_rate_limit"] = two_stages["default_rate_of_approved"] <= MAX_APPROVED_DEFAULT_RATE
     print("\nTwo stages on the whole holdout:")
     print(two_stages.round(4).to_string(index=False))
     holdout_sweep = cutoff_sweep(holdout)
@@ -404,13 +430,16 @@ def main(quick: bool, max_default_rate: float | None) -> None:
     joblib.dump(
         {"model": model, "encoder": encoder, "edu_map": edu_map, "calibration_method": CALIBRATION,
          "calibrator": calibrator, "settings": settings, "feature_columns": list(X_train.columns),
-         "dropped_columns": dead, "second_look_cutoff": second_cutoff,
+         "dropped_columns": dead, "second_look_cutoff": second_cutoff, "drift": drift,
+         "max_approved_default_rate": MAX_APPROVED_DEFAULT_RATE, "selection_default_rate": max_default_rate,
+         "inclusion_penalty_per_point": INCLUSION_PENALTY_PER_POINT,
          "stage1_threshold": float(logistic["stage1_threshold"])},
         ARTIFACTS_DIR / "second_look_random_forest.joblib",
     )
     final_holdout.to_csv(PREDICTIONS_DIR / "two_stage_random_forest_holdout.csv", index=False)
     p_score_raw = model.predict_proba(X_score)[:, 1]
-    score = add_second_look(stage1["score"], score_referred, p_score_raw, calibrate(p_score_raw, calibrator))
+    score = add_second_look(stage1["score"], score_referred, p_score_raw,
+                            with_drift(calibrate(p_score_raw, calibrator), score_referred))
     final_table(score, second_cutoff).to_csv(PREDICTIONS_DIR / "two_stage_random_forest_score.csv", index=False)
 
     config = {
@@ -426,6 +455,8 @@ def main(quick: bool, max_default_rate: float | None) -> None:
         "settings": settings,
         "calibration_method": CALIBRATION,
         "max_approved_default_rate": max_default_rate,
+        "thin_file_drift_per_week": drift["slope"],
+        "inclusion_penalty_per_point": INCLUSION_PENALTY_PER_POINT,
         "selected_second_cutoff": second_cutoff,
         "most_profitable_second_cutoff": profit_cutoff,
         "all_applicants_rows": p_all_applicants is not None,
@@ -450,7 +481,7 @@ if __name__ == "__main__":
     parser.add_argument("--quick", action="store_true", help="skip the tuning loop")
     parser.add_argument("--max-default-rate", type=float, default=None,
                         help="max default rate of all approved loans when picking the second cutoff "
-                             "(default: stage 1's limit)")
+                             "(default: models/policy.py's selection ceiling, 10.3%%)")
     args = parser.parse_args()
     if args.max_default_rate is not None and not 0 < args.max_default_rate <= 1:
         parser.error("--max-default-rate must be between 0 and 1")
