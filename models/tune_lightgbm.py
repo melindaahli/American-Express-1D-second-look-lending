@@ -8,16 +8,20 @@ Run from the repository root with:
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import lightgbm as lgb
 import pandas as pd
 from sklearn.metrics import log_loss
 
-from splits import TUNE_END_WEEK, TRAIN_END_WEEK, get_features_target_segment
-from train_lightgbm import DEFAULT_PARAMS, apply_prep, fit_prep, train_lgbm
-
 ROOT_DIR = Path(__file__).resolve().parents[1]
+# lets `python models/tune_lightgbm.py` and other scripts import the repo's packages
+sys.path.insert(0, str(ROOT_DIR))
+
+from models.splits import TUNE_END_WEEK, TRAIN_END_WEEK, get_features_target_segment
+from notebooks.train_lightgbm import DEFAULT_PARAMS, apply_prep, fit_prep, train_lgbm
+
 TRAIN_PATH = ROOT_DIR / "data/features/train_features.csv"
 OUTPUT_PATH = ROOT_DIR / "reports/model/tuning_results.csv"
 
