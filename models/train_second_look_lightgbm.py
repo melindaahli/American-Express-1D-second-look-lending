@@ -31,6 +31,8 @@ sys.path.insert(0, str(ROOT_DIR / "models"))
 from splits import SEGMENT, get_features_target_segment, make_splits
 from logistic_baseline import build_preprocessor, clean_X, fit_calibrator
 from notebooks.train_lightgbm import DEFAULT_PARAMS, apply_prep, fit_prep, train_lgbm
+from tune_lightgbm import PARAMETER_CANDIDATES
+from policy import SELECTION_DEFAULT_RATE, inclusive_profit_score, pick_policy_cutoff
 
 
 FEATURES_DIR = ROOT_DIR / "data" / "features"
@@ -38,6 +40,12 @@ PREDICTIONS_DIR = ROOT_DIR / "data" / "predictions"
 ARTIFACTS_DIR = ROOT_DIR / "models" / "artifacts"
 REPORTS_DIR = ROOT_DIR / "reports" / "second_look_lightgbm"
 STAGE1_PATH = PREDICTIONS_DIR / "logistic_labeled_predictions.csv"
+# what models/logistic_baseline.py writes for weeks 64-69, 70-75 and 76-91; used when
+# STAGE1_PATH does not exist
+STAGE1_SPLIT_PATHS = [
+    PREDICTIONS_DIR / f"logistic_{split}_predictions.csv"
+    for split in ("calibration", "policy_validation", "holdout")
+]
 STAGE1_SCORE_PATH = PREDICTIONS_DIR / "logistic_score_predictions.csv"
 LOGISTIC_ARTIFACT_PATH = ARTIFACTS_DIR / "logistic_pipeline.joblib"
 SECOND_LOOK_CUTOFF = 0.20
@@ -53,7 +61,13 @@ TRAIN_ROUTE_FOLD_WEEKS = 8
 
 
 def load_stage1_predictions(path: Path) -> pd.DataFrame:
-    predictions = pd.read_csv(path)
+    if path == STAGE1_PATH and not path.is_file():
+        missing = [split for split in STAGE1_SPLIT_PATHS if not split.is_file()]
+        if missing:
+            raise FileNotFoundError(f"Missing {missing}. Run models/logistic_baseline.py first.")
+        predictions = pd.concat([pd.read_csv(split) for split in STAGE1_SPLIT_PATHS], ignore_index=True)
+    else:
+        predictions = pd.read_csv(path)
     if "p_default" not in predictions and "predicted_default_probability" in predictions:
         predictions = predictions.rename(
             columns={"predicted_default_probability": "p_default"}
@@ -252,7 +266,7 @@ def run(
     stage1_path: Path = STAGE1_PATH,
     second_cutoff: float = SECOND_LOOK_CUTOFF,
     logistic_artifact_path: Path = LOGISTIC_ARTIFACT_PATH,
-    max_approved_default_rate: float = 0.10,
+    max_approved_default_rate: float = SELECTION_DEFAULT_RATE,
 ) -> None:
     train_df = pd.read_csv(FEATURES_DIR / "train_features.csv", low_memory=False)
     test_df = pd.read_csv(FEATURES_DIR / "test_features.csv", low_memory=False)
@@ -314,12 +328,9 @@ def run(
     X_selection = apply_prep(X_selection, prep_rules)
     X_calibration = apply_prep(X_calibration, prep_rules)
 
-    candidates = (
-        {},
-        {"num_leaves": 15, "min_child_samples": 100},
-        {"num_leaves": 31, "min_child_samples": 100, "lambda_l2": 5.0},
-        {"learning_rate": 0.03, "num_leaves": 31, "min_child_samples": 100},
-    )
+    # Shuzana's grid (models/tune_lightgbm.py) plus the one earlier candidate it lacks;
+    # picked here on weeks 68-69 so calibration and cutoff weeks stay unseen
+    candidates = (*PARAMETER_CANDIDATES, {"num_leaves": 15, "min_child_samples": 100})
     tuning_rows = []
     best_model = None
     best_params = None
@@ -411,24 +422,19 @@ def run(
             "policy": f"second_cutoff_{cutoff:.2f}",
             **two_stage_metrics(policy_routes, policy_probabilities, cutoff),
         }
-        for cutoff in np.round(np.arange(0.08, 0.401, 0.02), 2)
+        for cutoff in np.round(np.arange(0.10, 0.4001, 0.005), 3)
         ],
     ]
     policy_thresholds = pd.DataFrame(policy_threshold_rows)
-    feasible = policy_thresholds.loc[
-        policy_thresholds["default_rate_of_approved"] <= max_approved_default_rate
-    ]
-    if feasible.empty:
-        selected_cutoff = 0.0
-        selected_policy_row = policy_thresholds.loc[
-            policy_thresholds["second_cutoff"] == 0.0
-        ].iloc[0]
-    else:
-        selected_policy_row = feasible.sort_values(
-            ["expected_profit", "inclusion_gap", "rescued"],
-            ascending=[False, True, False],
-        ).iloc[0]
-        selected_cutoff = float(selected_policy_row["second_cutoff"])
+    policy_thresholds["inclusive_profit_score"] = inclusive_profit_score(
+        policy_thresholds["expected_profit"], policy_thresholds["inclusion_gap"]
+    )
+    # the team's shared rule (models/policy.py), same as the other second looks
+    stage1_profit = float(
+        policy_thresholds.loc[policy_thresholds["second_cutoff"] == 0.0, "expected_profit"].iloc[0]
+    )
+    picked = pick_policy_cutoff(policy_thresholds, stage1_profit, max_approved_default_rate)
+    selected_cutoff = 0.0 if picked is None else picked
     policy_thresholds["approved_default_rate_limit"] = max_approved_default_rate
     policy_thresholds["meets_default_rate_limit"] = (
         policy_thresholds["default_rate_of_approved"] <= max_approved_default_rate
@@ -543,6 +549,7 @@ def run(
             "excluded_features": EXCLUDED_FEATURES,
         },
         ARTIFACTS_DIR / "second_look_lightgbm.joblib",
+        compress=3,
     )
     metrics.to_csv(REPORTS_DIR / "metrics.csv", index=False)
     two_stage.to_csv(REPORTS_DIR / "two_stage.csv", index=False)
@@ -609,7 +616,7 @@ if __name__ == "__main__":
     parser.add_argument("--stage1", type=Path, default=STAGE1_PATH)
     parser.add_argument("--second-cutoff", type=float, default=SECOND_LOOK_CUTOFF)
     parser.add_argument("--logistic-artifact", type=Path, default=LOGISTIC_ARTIFACT_PATH)
-    parser.add_argument("--max-approved-default-rate", type=float, default=0.10)
+    parser.add_argument("--max-approved-default-rate", type=float, default=SELECTION_DEFAULT_RATE)
     args = parser.parse_args()
     if not 0 < args.second_cutoff < 1:
         parser.error("--second-cutoff must be between 0 and 1")
