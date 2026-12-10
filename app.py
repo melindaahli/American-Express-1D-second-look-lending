@@ -228,8 +228,24 @@ def score_second_look_forest(raw_row: pd.DataFrame, artifact: dict) -> float:
     return float(p[0])
 
 
+def score_second_look_lightgbm(raw_row: pd.DataFrame, artifact: dict) -> float:
+    """The LightGBM second look's chance of default, from its artifact alone:
+    the training script's prep and its isotonic calibrator."""
+    # imported here so a missing training dependency only turns off this scorer
+    from notebooks.train_lightgbm import apply_prep
+
+    features, _, _ = get_features_target_segment(raw_row)
+    features = features.drop(columns=artifact["excluded_features"], errors="ignore")
+    prepared = apply_prep(features, artifact["prep_rules"])
+    raw = artifact["model"].predict(prepared, num_iteration=artifact["best_iteration"])
+    return float(artifact["calibrator"].predict(raw)[0])
+
+
 # second looks the consumer page can score live; the best of these makes the decision
-SECOND_LOOK_SCORERS = {"second_look_random_forest": score_second_look_forest}
+SECOND_LOOK_SCORERS = {
+    "second_look_lightgbm": score_second_look_lightgbm,
+    "second_look_random_forest": score_second_look_forest,
+}
 
 
 @st.cache_resource
