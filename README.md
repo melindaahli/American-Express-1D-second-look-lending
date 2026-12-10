@@ -57,15 +57,17 @@ Only needed to retrain the models or change what the app shows. With the data in
 1. `python run_pipeline.py`: clean the data and build the features (`data/features/`)
 2. `python models/logistic_baseline.py`: the baseline (stage 1) model and its holdout predictions
 3. `python models/train_second_look_random_forest.py`: the random forest second look
-4. `python models/compare_all_applicant_models.py`: LightGBM and random forest trained on all applicants
-5. `python models/build_app_data.py`: package the results into `app_data/` for the app
+4. `python models/train_second_look_lightgbm.py`: the LightGBM second look, choosing among the parameter sets in `models/tune_lightgbm.py`
+5. `python models/compare_all_applicant_models.py`: LightGBM and random forest trained on all applicants
+6. `python models/build_app_data.py`: package the results into `app_data/` for the app
 
 Then commit `app_data/` and the changed files in `models/artifacts/` so everyone sees the new results.
 
 Notes:
 
 - `python models/evaluate_test.py` scores the test file once and needs `solution.csv`, which is not in the repo.
-- `models/train_second_look_lightgbm.py` reads `data/predictions/logistic_labeled_predictions.csv`, which no script writes yet. Until it does, the app shows the LightGBM second look only if its scores are already in `app_data/`.
+- `reports/all_applicant_models/decision_quality.csv` was written before the LightGBM second look was retuned, so its "baseline + LightGBM second look" row shows the earlier version (cutoff 0.225). The app's numbers come from `app_data/` and are current.
+- `python models/tune_lightgbm.py` is the standalone parameter search for thin-file LightGBM (results in `reports/model/tuning_results.csv`). Its parameter sets are what step 4 picks from.
 
 ---
 
